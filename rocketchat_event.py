@@ -1,0 +1,359 @@
+from __future__ import annotations
+
+import base64
+import os
+import tempfile
+from typing import TYPE_CHECKING, Callable
+from urllib.parse import urlparse
+
+from astrbot import logger
+from astrbot.api.event import AstrMessageEvent, MessageChain
+from astrbot.api.message_components import (
+    At,
+    AtAll,
+    Face,
+    File,
+    Forward,
+    Image,
+    Json,
+    Location,
+    Music,
+    Plain,
+    Poke,
+    Record,
+    Reply,
+    Share,
+    Video,
+)
+from astrbot.api.platform import AstrBotMessage, PlatformMetadata
+
+if TYPE_CHECKING:
+    from .rocketchat_adapter import RocketChatAdapter
+
+
+class RocketChatMessageEvent(AstrMessageEvent):
+    """
+    Rocket.Chat 平台消息事件。
+
+    负责将 AstrBot 框架生成的 MessageChain 回复发送回 Rocket.Chat 对应的房间。
+    每一条收到的消息都会对应一个该事件实例，保存了目标 room_id 和适配器引用，
+    以便在 send() 时知道发往哪个房间、以及调用适配器的发送方法。
+    """
+
+    def __init__(
+        self,
+        message_str: str,
+        message_obj: AstrBotMessage,
+        platform_meta: PlatformMetadata,
+        session_id: str,
+        room_id: str,
+        thread_id: str | None,
+        adapter: "RocketChatAdapter",
+        quote_original: bool = False,
+    ) -> None:
+        """
+        Parameters
+        ----------
+        message_str:    纯文本消息字符串（供 LLM / 指令解析使用）
+        message_obj:    完整的 AstrBotMessage 对象
+        platform_meta:  平台元数据
+        session_id:     会话 ID（等于 Rocket.Chat 的 roomId）
+        room_id:        Rocket.Chat 房间 ID，发送回复时使用
+        thread_id:      Rocket.Chat 线程 ID，回复线程消息时使用
+        adapter:        RocketChatAdapter 实例，持有 HTTP session 和发送方法
+        """
+        super().__init__(message_str, message_obj, platform_meta, session_id)
+        self.room_id: str = room_id
+        self.thread_id: str | None = thread_id
+        self.quote_original: bool = quote_original
+        self.adapter: "RocketChatAdapter" = adapter
+
+    # ------------------------------------------------------------------
+    # 核心：将 MessageChain 发送到 Rocket.Chat
+    # ------------------------------------------------------------------
+
+    async def send(self, message: MessageChain) -> None:
+        """
+        将 AstrBot 生成的消息链发送回 Rocket.Chat。
+
+        回复场景：
+        - 频道 @mention（非线程）→ 引用原消息发到大厅（quote_original=True）
+        - 线程 @mention          → 在同一线程里回复（thread_id 已设置）
+        - 私信                   → 直接回复（无 tmid，无引用）
+
+        注意：必须在末尾调用 await super().send(message)，
+              框架依赖该调用更新内部发送状态与统计指标。
+        """
+        logger.debug(
+            "[RocketChat][Event] send() quote_original=%s thread_id=%r chain=%r",
+            self.quote_original,
+            self.thread_id,
+            [type(c).__name__ for c in message.chain],
+        )
+        text_parts: list[str] = []
+        pending_images: list[Image] = []
+
+        for comp in message.chain:
+            if isinstance(comp, Plain):
+                text_parts.append(comp.text)
+
+            elif isinstance(comp, AtAll):
+                text_parts.append("@all ")
+
+            elif isinstance(comp, At):
+                # Rocket.Chat 支持 @username 格式的提及
+                # AstrBot At 组件可能使用 name 或 qq 字段存储用户标识
+                mention_name = (
+                    getattr(comp, "name", None) or getattr(comp, "qq", None) or ""
+                )
+                if mention_name:
+                    text_parts.append(f"@{mention_name} ")
+
+            elif isinstance(comp, Image):
+                # 先把前面累积的文本发出去，再发图片，保持顺序
+                combined = "".join(text_parts).strip()
+                if combined:
+                    await self._flush_text(combined)
+                    text_parts.clear()
+                pending_images.append(comp)
+
+            elif isinstance(comp, File):
+                combined = "".join(text_parts).strip()
+                if combined:
+                    await self._flush_text(combined)
+                    text_parts.clear()
+                await self._send_file_component(comp)
+
+            elif isinstance(comp, Record):
+                combined = "".join(text_parts).strip()
+                if combined:
+                    await self._flush_text(combined)
+                    text_parts.clear()
+                await self._send_record_component(comp)
+
+            elif isinstance(comp, Video):
+                combined = "".join(text_parts).strip()
+                if combined:
+                    await self._flush_text(combined)
+                    text_parts.clear()
+                await self._send_video_component(comp)
+
+            elif isinstance(comp, Reply):
+                # AstrBot 会自动在部分场景附加 Reply 组件。
+                # 由于 Rocket.Chat 适配器已经使用了原生的引用回复语法 (quote_original)
+                # 或者通过 thread (tmid) 回复，因此直接无视它，避免把内部对象发出去
+                pass
+
+            else:
+                # 其他组件（Forward 等）暂时转文本兜底
+                fallback = str(comp)
+                if fallback:
+                    text_parts.append(fallback)
+
+        # 发送剩余文本
+        remaining_text = "".join(text_parts).strip()
+        if remaining_text:
+            await self._flush_text(remaining_text)
+
+        # 发送所有图片
+        for img in pending_images:
+            await self._send_image_component(img)
+
+        # ⚠️ 必须调用父类 send，框架在此更新发送状态 & 上报 Metric
+        await super().send(message)
+
+    async def _flush_text(self, text: str) -> None:
+        """发送一段文本，自动选择引用回复或普通发送。"""
+        logger.debug(
+            "[RocketChat][Event] _flush_text() quote_original=%s text=%r",
+            self.quote_original,
+            text[:80],
+        )
+        if self.quote_original:
+            await self.adapter.send_with_quote(
+                self.room_id,
+                text,
+                self.message_obj.raw_message,
+                self.message_obj.sender.nickname or self.message_obj.sender.user_id,
+            )
+            # 第一段文本已作为引用发出，后续内容走普通发送
+            self.quote_original = False
+        else:
+            await self.adapter.send_text(self.room_id, text, tmid=self.thread_id)
+
+    async def _send_file_component(self, file_comp: File) -> None:
+        """发送普通文件组件。"""
+        file_ref = file_comp.file or file_comp.url or ""
+        if not file_ref:
+            logger.warning("[RocketChat] 收到空文件组件，已跳过")
+            return
+
+        if file_ref.startswith("http://") or file_ref.startswith("https://"):
+            text = (
+                f"{file_comp.name}: {file_ref}"
+                if getattr(file_comp, "name", None)
+                else file_ref
+            )
+            await self.adapter.send_text(self.room_id, text, self.thread_id)
+            return
+
+        local_path = file_ref.replace("file:///", "").replace("file://", "")
+        if local_path:
+            await self.adapter.send_file(
+                self.room_id,
+                local_path,
+                filename=getattr(file_comp, "name", None),
+                tmid=self.thread_id,
+            )
+        else:
+            logger.warning(f"[RocketChat] 无法识别的文件路径格式: {file_ref!r}，已跳过")
+
+    async def _send_record_component(self, record: Record) -> None:
+        """发送语音组件。"""
+        file_ref = record.file or getattr(record, "url", None) or ""
+        if not file_ref:
+            logger.warning("[RocketChat] 收到空 file 字段的 Record 组件，已跳过")
+            return
+
+        local_path, cleanup = await self._resolve_uploadable_path(
+            file_ref,
+            default_suffix=".ogg",
+        )
+        if not local_path:
+            logger.warning(f"[RocketChat] 无法识别的语音路径格式: {file_ref!r}，已跳过")
+            return
+
+        try:
+            await self.adapter.send_file(
+                self.room_id,
+                local_path,
+                filename=self._guess_filename(file_ref, local_path, "record.ogg"),
+                tmid=self.thread_id,
+            )
+        finally:
+            if cleanup:
+                cleanup()
+
+    async def _send_video_component(self, video: Video) -> None:
+        """发送视频组件。"""
+        file_ref = video.file or ""
+        if not file_ref:
+            logger.warning("[RocketChat] 收到空 file 字段的 Video 组件，已跳过")
+            return
+
+        local_path, cleanup = await self._resolve_uploadable_path(
+            file_ref,
+            default_suffix=".mp4",
+        )
+        if not local_path:
+            logger.warning(f"[RocketChat] 无法识别的视频路径格式: {file_ref!r}，已跳过")
+            return
+
+        try:
+            await self.adapter.send_file(
+                self.room_id,
+                local_path,
+                filename=self._guess_filename(file_ref, local_path, "video.mp4"),
+                tmid=self.thread_id,
+            )
+        finally:
+            if cleanup:
+                cleanup()
+
+    async def _resolve_uploadable_path(
+        self,
+        file_ref: str,
+        default_suffix: str,
+    ) -> tuple[str | None, Callable[[], None] | None]:
+        """将组件引用解析为可上传的本地文件路径。"""
+        if file_ref.startswith("http://") or file_ref.startswith("https://"):
+            return await self._download_to_temp(file_ref, default_suffix)
+        if file_ref.startswith("base64://"):
+            return self._decode_base64_to_temp(file_ref, default_suffix)
+
+        local_path = file_ref.replace("file:///", "").replace("file://", "")
+        return (local_path or None, None)
+
+    async def _download_to_temp(
+        self,
+        url: str,
+        default_suffix: str,
+    ) -> tuple[str | None, Callable[[], None] | None]:
+        parsed = urlparse(url)
+        suffix = (
+            "." + parsed.path.rsplit(".", 1)[-1]
+            if "." in parsed.path.rsplit("/", 1)[-1]
+            else default_suffix
+        )
+        try:
+            async with self.adapter._http_session.get(url) as resp:
+                if resp.status >= 400:
+                    logger.error(f"[RocketChat] 下载媒体失败 {resp.status}: {url}")
+                    return None, None
+                raw = await resp.read()
+        except Exception as exc:
+            logger.error(f"[RocketChat] 下载媒体异常: {exc!r}")
+            return None, None
+
+        tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+        try:
+            tmp.write(raw)
+            tmp.close()
+            return tmp.name, lambda: os.unlink(tmp.name)
+        except Exception:
+            tmp.close()
+            os.unlink(tmp.name)
+            raise
+
+    def _decode_base64_to_temp(
+        self,
+        file_ref: str,
+        default_suffix: str,
+    ) -> tuple[str | None, Callable[[], None] | None]:
+        try:
+            raw = base64.b64decode(file_ref[len("base64://") :])
+        except Exception as exc:
+            logger.error(f"[RocketChat] Base64 媒体处理失败: {exc!r}")
+            return None, None
+
+        tmp = tempfile.NamedTemporaryFile(suffix=default_suffix, delete=False)
+        try:
+            tmp.write(raw)
+            tmp.close()
+            return tmp.name, lambda: os.unlink(tmp.name)
+        except Exception:
+            tmp.close()
+            os.unlink(tmp.name)
+            raise
+
+    def _guess_filename(self, file_ref: str, local_path: str, fallback: str) -> str:
+        parsed = urlparse(file_ref)
+        candidate = parsed.path.rsplit("/", 1)[-1] if parsed.path else ""
+        if candidate:
+            return candidate
+        local_name = local_path.replace("\\", "/").rsplit("/", 1)[-1]
+        return local_name or fallback
+
+    async def _send_image_component(self, img: Image) -> None:
+        """发送图片组件（统一转换为本地上传以避免防盗链问题）。"""
+        file_ref: str = img.file or ""
+
+        if not file_ref:
+            logger.warning("[RocketChat] 收到空 file 字段的 Image 组件，已跳过")
+            return
+
+        local_path, cleanup = await self._resolve_uploadable_path(
+            file_ref,
+            default_suffix=".png",
+        )
+        if not local_path:
+            logger.warning(f"[RocketChat] 无法解析图片路径: {file_ref!r}，已跳过")
+            return
+
+        try:
+            await self.adapter.send_image_file(
+                self.room_id, local_path, tmid=self.thread_id
+            )
+        finally:
+            if cleanup:
+                cleanup()

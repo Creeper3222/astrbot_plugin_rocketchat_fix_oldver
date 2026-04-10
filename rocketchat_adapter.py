@@ -1,0 +1,1633 @@
+"""
+Rocket.Chat 平台适配器（Platform Adapter）
+
+架构：
+  - REST API  → 认证（POST /api/v1/login）、发送消息（POST /api/v1/chat.postMessage）
+  - WebSocket → DDP 协议实时接收消息（wss://server/websocket）
+
+依赖：aiohttp
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import mimetypes
+import os
+import tempfile
+import time
+from asyncio import Queue
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Optional, Set
+from urllib.parse import urlparse
+
+import aiohttp
+from astrbot import logger
+from astrbot.api.event import MessageChain
+from astrbot.api.message_components import File, Image, Plain, Record, Video
+from astrbot.api.platform import (
+    AstrBotMessage,
+    Group,
+    MessageMember,
+    MessageType,
+    Platform,
+    PlatformMetadata,
+    register_platform_adapter,
+)
+
+from .rocketchat_event import RocketChatMessageEvent
+
+
+@register_platform_adapter(
+    "rocket_chat",
+    "Rocket.Chat 消息平台适配器",
+    default_config_tmpl={
+        "id": "rocket_chat",
+        "server_url": "http://localhost:3000",
+        "username": "",
+        "password": "",
+        "reconnect_delay": 5.0,
+    },
+    support_streaming_message=False,
+)
+class RocketChatAdapter(Platform):
+    """
+    Rocket.Chat 平台适配器。
+
+    配置项（default_config_tmpl）：
+      id             : 适配器实例唯一标识，默认 "rocket_chat"
+      server_url     : Rocket.Chat 服务器地址，如 http://localhost:3000
+      username       : 机器人账号用户名
+      password       : 机器人账号密码
+      reconnect_delay: WebSocket 断线后重连等待秒数，默认 5.0
+    """
+
+    def __init__(
+        self,
+        platform_config: dict,
+        platform_settings: dict,
+        event_queue: Queue,
+    ) -> None:
+        super().__init__(platform_config, event_queue)
+        self.settings: dict = platform_settings
+
+        # 配置读取
+        self.server_url: str = platform_config.get(
+            "server_url", "http://localhost:3000"
+        ).rstrip("/")
+        self.username: str = platform_config.get("username", "")
+        self.password: str = platform_config.get("password", "")
+        self.reconnect_delay: float = float(platform_config.get("reconnect_delay", 5.0))
+
+        # 运行时状态
+        self.auth_token: Optional[str] = None
+        self.user_id: Optional[str] = None
+        self.bot_username: Optional[str] = None
+
+        self._http_session: Optional[aiohttp.ClientSession] = None
+        self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
+        self._running: bool = False
+        # 停止信号：terminate() 调用时 set，用于立即打断重连 sleep
+        self._stop_event: Optional[asyncio.Event] = None
+
+        # 房间类型缓存（避免重复 API 请求）
+        # key: room_id, value: "c"（频道）| "p"（私有群组）| "d"（私信）
+        self._room_type_cache: Dict[str, str] = {}
+        # 房间名称缓存，用于构造 message_link
+        self._room_name_cache: Dict[str, str] = {}
+        # 已订阅房间集合，防止重复订阅导致消息被多次处理
+        self._subscribed_rooms: set = set()
+
+        self._meta = PlatformMetadata(
+            name="rocket_chat",
+            description="Rocket.Chat 消息平台适配器",
+            id=platform_config.get("id", "rocket_chat"),
+            support_streaming_message=False,
+        )
+
+    # ------------------------------------------------------------------ #
+    #  Platform 抽象方法实现                                                #
+    # ------------------------------------------------------------------ #
+
+    def meta(self) -> PlatformMetadata:
+        return self._meta
+
+    async def run(self) -> None:
+        """适配器主入口，持续运行并自动重连。"""
+        self._running = True
+        self._stop_event = asyncio.Event()
+        self._http_session = aiohttp.ClientSession()
+
+        try:
+            # 第一步：REST API 登录，获取 authToken / userId
+            await self._rest_login()
+
+            # 第二步：外层重连循环
+            while self._running:
+                try:
+                    await self._ws_connect_and_listen()
+                except asyncio.CancelledError:
+                    # CancelledError 不能吞掉，必须重新抛出
+                    raise
+                except Exception as exc:
+                    if not self._running:
+                        break
+                    logger.warning(
+                        f"[RocketChat] WebSocket 连接断开: {exc!r}，"
+                        f"{self.reconnect_delay:.1f}s 后重连..."
+                    )
+                    # 用 Event 等待，terminate() 可立即打断而不必等满 reconnect_delay
+                    try:
+                        await asyncio.wait_for(
+                            self._stop_event.wait(), timeout=self.reconnect_delay
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+        finally:
+            await self._cleanup()
+
+    async def terminate(self) -> None:
+        """停止适配器，由 AstrBot 在关闭或禁用时调用。"""
+        self._running = False
+        # 立即唤醒正在等待重连 sleep 的协程
+        if self._stop_event is not None:
+            self._stop_event.set()
+        await self._cleanup()
+        await super().terminate()
+
+    async def send_by_session(
+        self,
+        session: Any,
+        message_chain: MessageChain,
+    ) -> None:
+        """
+        由框架调用，主动向指定会话发送消息（非响应用户消息触发）。
+
+        session.session_id 对应 Rocket.Chat 的 room_id。
+        """
+        room_id = session.session_id
+        await self._send_message_chain(
+            room_id, message_chain, getattr(session, "message_id", None)
+        )
+        # 必须调用：父类上报统计指标
+        await super().send_by_session(session, message_chain)
+
+    # ------------------------------------------------------------------ #
+    #  内部辅助：清理资源                                                   #
+    # ------------------------------------------------------------------ #
+
+    async def _cleanup(self) -> None:
+        """关闭 WebSocket 和 HTTP Session。"""
+        if self._ws and not self._ws.closed:
+            try:
+                await self._ws.close()
+            except Exception:
+                pass
+        if self._http_session and not self._http_session.closed:
+            try:
+                await self._http_session.close()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------ #
+    #  REST API                                                            #
+    # ------------------------------------------------------------------ #
+
+    async def _rest_login(self) -> None:
+        """通过 REST API 登录，获取 authToken 和 userId。"""
+        url = f"{self.server_url}/api/v1/login"
+        async with self._http_session.post(
+            url,
+            json={"user": self.username, "password": self.password},
+        ) as resp:
+            data = await resp.json()
+
+        if data.get("status") != "success":
+            raise RuntimeError(f"[RocketChat] REST 登录失败: {data}")
+
+        d = data["data"]
+        self.auth_token = d["authToken"]
+        self.user_id = d["userId"]
+        self.bot_username = d["me"]["username"]
+
+        logger.info(
+            f"[RocketChat] 登录成功 | 用户: {self.bot_username} | userId: {self.user_id}"
+        )
+
+    def _auth_headers(self) -> dict:
+        """构造认证请求头。"""
+        return {
+            "X-Auth-Token": self.auth_token,
+            "X-User-Id": self.user_id,
+            "Content-Type": "application/json",
+        }
+
+    async def _get_subscriptions(self) -> List[dict]:
+        """获取机器人所有订阅的房间列表。"""
+        url = f"{self.server_url}/api/v1/subscriptions.get"
+        async with self._http_session.get(url, headers=self._auth_headers()) as resp:
+            data = await resp.json()
+        return data.get("update", []) if data.get("success") else []
+
+    async def _get_room_type(self, room_id: str) -> str:
+        """
+        获取房间类型，带本地缓存。
+
+        返回值：
+          "c"  → 公开频道（channel）
+          "p"  → 私有群组（private group）
+          "d"  → 私信（direct message）
+        """
+        if room_id in self._room_type_cache:
+            logger.debug(
+                f"[RocketChat][room] cache hit room_id={room_id!r} type={self._room_type_cache[room_id]!r}"
+            )
+            return self._room_type_cache[room_id]
+
+        url = f"{self.server_url}/api/v1/rooms.info?roomId={room_id}"
+        logger.debug(
+            f"[RocketChat][room] fetching room info room_id={room_id!r} url={url}"
+        )
+        try:
+            async with self._http_session.get(
+                url, headers=self._auth_headers()
+            ) as resp:
+                data = await resp.json()
+            logger.debug(
+                f"[RocketChat][room] room info response room_id={room_id!r} data={data}"
+            )
+            if data.get("success"):
+                room = data.get("room", {})
+                room_type = room.get("t", "c")
+                self._room_type_cache[room_id] = room_type
+                room_name = room.get("name") or room.get("fname")
+                if room_name:
+                    self._room_name_cache[room_id] = room_name
+                logger.debug(
+                    f"[RocketChat][room] resolved room_id={room_id!r} type={room_type!r}"
+                )
+                return room_type
+        except Exception as e:
+            logger.warning(f"[RocketChat] 获取房间类型失败 room_id={room_id}: {e}")
+
+        logger.debug(f"[RocketChat][room] fallback room_id={room_id!r} type='c'")
+        return "c"
+
+    def _build_message_link(self, room_id: str, message_id: str) -> str:
+        """构造指向原始消息的 Rocket.Chat 深链接（用于引用附件）。"""
+        room_type = self._room_type_cache.get(room_id, "c")
+        room_name = self._room_name_cache.get(room_id, "")
+        if not room_name:
+            return ""
+        if room_type == "c":
+            path = f"channel/{room_name}"
+        elif room_type == "p":
+            path = f"group/{room_name}"
+        else:
+            return ""
+        return f"{self.server_url}/{path}?msg={message_id}"
+
+    # ------------------------------------------------------------------ #
+    #  WebSocket / DDP 协议                                                #
+    # ------------------------------------------------------------------ #
+
+    async def _ws_connect_and_listen(self) -> None:
+        """建立 WebSocket 连接，完成 DDP 握手、认证、订阅，然后进入消息监听循环。"""
+        # 将 http(s) 替换为 ws(s)
+        ws_url = (
+            self.server_url.replace("https://", "wss://", 1).replace(
+                "http://", "ws://", 1
+            )
+        ) + "/websocket"
+
+        # 重连时重置订阅集合，让本次连接重新订阅所有房间
+        self._subscribed_rooms.clear()
+
+        async with self._http_session.ws_connect(
+            ws_url,
+            heartbeat=30.0,  # aiohttp 层面 TCP 心跳
+            max_msg_size=0,  # 不限制单条消息大小
+        ) as ws:
+            self._ws = ws
+            try:
+                # DDP 三步握手：connect → login → subscribe
+                await self._ddp_connect(ws)
+                await self._ddp_login(ws)
+
+                subscriptions = await self._get_subscriptions()
+                await self._ddp_subscribe_rooms(ws, subscriptions)
+                await self._ddp_subscribe_user_events(ws)
+
+                logger.info(
+                    f"[RocketChat] WebSocket 就绪，共订阅 {len(subscriptions)} 个房间"
+                )
+
+                # 进入主监听循环
+                await self._ws_listen_loop(ws)
+            finally:
+                self._ws = None
+
+    async def _ddp_connect(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        """发送 DDP connect 握手报文并等待 connected 确认。"""
+        await ws.send_json(
+            {
+                "msg": "connect",
+                "version": "1",
+                "support": ["1"],
+            }
+        )
+
+        async for raw in ws:
+            if raw.type != aiohttp.WSMsgType.TEXT:
+                continue
+            data = json.loads(raw.data)
+            if data.get("msg") == "ping":
+                await ws.send_json({"msg": "pong"})
+            elif data.get("msg") == "connected":
+                logger.debug("[RocketChat] DDP connect 握手成功")
+                return
+
+        raise RuntimeError("[RocketChat] DDP connect 未收到 connected 响应")
+
+    async def _ddp_login(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        """使用 REST authToken 进行 DDP 认证。"""
+        await ws.send_json(
+            {
+                "msg": "method",
+                "method": "login",
+                "id": "ddp-login",
+                "params": [{"resume": self.auth_token}],
+            }
+        )
+
+        async for raw in ws:
+            if raw.type != aiohttp.WSMsgType.TEXT:
+                continue
+            data = json.loads(raw.data)
+            if data.get("msg") == "ping":
+                await ws.send_json({"msg": "pong"})
+            elif data.get("msg") == "result" and data.get("id") == "ddp-login":
+                if "error" in data:
+                    raise RuntimeError(f"[RocketChat] DDP 登录失败: {data['error']}")
+                logger.debug("[RocketChat] DDP 登录成功")
+                return
+
+        raise RuntimeError("[RocketChat] DDP login 未收到 result 响应")
+
+    async def _ddp_subscribe_rooms(
+        self,
+        ws: aiohttp.ClientWebSocketResponse,
+        subscriptions: List[dict],
+    ) -> None:
+        """为每个已订阅的房间建立 stream-room-messages 订阅。"""
+        for sub in subscriptions:
+            room_id = sub.get("rid")
+            if not room_id:
+                continue
+            # 从订阅数据顺带缓存房间类型和名称，减少后续 API 调用
+            room_type = sub.get("t")
+            if room_type:
+                self._room_type_cache[room_id] = room_type
+            room_name = sub.get("name") or sub.get("fname")
+            if room_name:
+                self._room_name_cache[room_id] = room_name
+            await ws.send_json(
+                {
+                    "msg": "sub",
+                    "id": f"room-{room_id}",
+                    "name": "stream-room-messages",
+                    "params": [room_id, False],
+                }
+            )
+            self._subscribed_rooms.add(room_id)
+
+    async def _ddp_subscribe_user_events(
+        self, ws: aiohttp.ClientWebSocketResponse
+    ) -> None:
+        """
+        订阅用户级别事件流（stream-notify-user），
+        用于感知机器人被加入新房间，从而动态补充订阅。
+        """
+        await ws.send_json(
+            {
+                "msg": "sub",
+                "id": f"user-notif-{self.user_id}",
+                "name": "stream-notify-user",
+                "params": [f"{self.user_id}/rooms-changed", False],
+            }
+        )
+
+    async def _ws_listen_loop(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        """持续读取 WebSocket 帧，分发给各处理器。"""
+        async for raw in ws:
+            if not self._running:
+                break
+
+            if raw.type == aiohttp.WSMsgType.TEXT:
+                try:
+                    data = json.loads(raw.data)
+                    await self._dispatch_ddp(data, ws)
+                except json.JSONDecodeError:
+                    logger.warning(f"[RocketChat] 收到非 JSON 帧: {raw.data[:200]}")
+                except Exception as exc:
+                    logger.error(
+                        f"[RocketChat] 处理 DDP 消息时出错: {exc!r}",
+                        exc_info=True,
+                    )
+
+            elif raw.type in (
+                aiohttp.WSMsgType.CLOSE,
+                aiohttp.WSMsgType.CLOSED,
+                aiohttp.WSMsgType.CLOSING,
+                aiohttp.WSMsgType.ERROR,
+            ):
+                logger.debug(f"[RocketChat] WebSocket 帧类型: {raw.type}")
+                break
+
+    async def _dispatch_ddp(
+        self,
+        data: dict,
+        ws: aiohttp.ClientWebSocketResponse,
+    ) -> None:
+        """根据 DDP msg 字段将消息路由到对应处理器。"""
+        msg_type = data.get("msg")
+        collection = data.get("collection", "")
+
+        if msg_type == "ping":
+            # 应用层心跳：服务器发 ping，客户端必须回 pong
+            await ws.send_json({"msg": "pong"})
+
+        elif msg_type == "changed":
+            if collection == "stream-room-messages":
+                # 房间新消息推送
+                args: List[dict] = data.get("fields", {}).get("args", [])
+                for raw_msg in args:
+                    # 异步处理，避免阻塞接收循环
+                    asyncio.create_task(self._process_incoming_message(raw_msg))
+
+            elif collection == "stream-notify-user":
+                # 用户级别通知（如：被加入新房间）
+                await self._handle_user_notification(data, ws)
+
+        elif msg_type == "added":
+            # DDP 初始化数据，暂不处理
+            pass
+
+        elif msg_type == "ready":
+            # 订阅就绪确认，暂不处理
+            pass
+
+    async def _handle_user_notification(
+        self,
+        data: dict,
+        ws: aiohttp.ClientWebSocketResponse,
+    ) -> None:
+        """处理 stream-notify-user 事件，动态订阅新加入的房间。"""
+        fields = data.get("fields", {})
+        event_name = fields.get("eventName", "")
+        args: list = fields.get("args", [])
+        if not args:
+            return
+
+        event_type = args[0] if len(args) > 0 else ""
+        room_payload = args[1] if len(args) > 1 and isinstance(args[1], dict) else None
+        room_id = ""
+        if room_payload:
+            room_id = room_payload.get("_id") or room_payload.get("rid") or ""
+
+        if room_id and event_name.endswith("/rooms-changed"):
+            room_type = room_payload.get("t")
+            if isinstance(room_type, str) and room_type:
+                self._room_type_cache[room_id] = room_type
+                logger.debug(
+                    f"[RocketChat][room] cached from notify room_id={room_id!r} type={room_type!r} event={event_type!r}"
+                )
+
+        # 只在真正新加入房间时订阅，updated 仅表示房间有活动，不需要重新订阅
+        if (
+            event_type == "inserted"
+            and room_id
+            and room_id not in self._subscribed_rooms
+        ):
+            await ws.send_json(
+                {
+                    "msg": "sub",
+                    "id": f"room-{room_id}",
+                    "name": "stream-room-messages",
+                    "params": [room_id, False],
+                }
+            )
+            self._subscribed_rooms.add(room_id)
+            logger.info(f"[RocketChat] 动态订阅新房间: {room_id}")
+
+    async def _normalize_media_url(self, media_url: str) -> str:
+        """将 Rocket.Chat 返回的相对媒体地址补全为绝对 URL。"""
+        if media_url.startswith("http://") or media_url.startswith("https://"):
+            return media_url
+        if media_url.startswith("/"):
+            return f"{self.server_url}{media_url}"
+        return f"{self.server_url}/{media_url}"
+
+    async def _download_image_with_auth(self, image_url: str) -> Optional[str]:
+        """
+        下载图片并转换为 Base64 URI，确保认证通过。
+        
+        对于 RocketChat 服务器上的图片（/file-upload），需要认证头才能访问。
+        本方法使用适配器的认证凭证下载图片，然后转换为 Base64，
+        这样 AstrBot 本体就不需要再次认证。
+        
+        :param image_url: 图片 URL（绝对或相对）
+        :return: Base64 URI (base64://...) 或原始 URL（如果是外部 URL）
+        """
+        # 步骤 1: 补全相对路径为完整 URL
+        full_url = image_url
+        if image_url.startswith("/"):
+            # 相对路径，补全为完整 URL
+            full_url = f"{self.server_url}{image_url}"
+        elif not image_url.startswith("http://") and not image_url.startswith("https://"):
+            # 既不是绝对路径也不是完整 URL，当作相对路径处理
+            full_url = f"{self.server_url}/{image_url}"
+        
+        # 步骤 2: 检查是否是本服务器的资源
+        is_local_resource = full_url.startswith(self.server_url) or "/file-upload" in image_url
+        
+        # 步骤 3: 外部 URL 直接返回，不需要下载和转换
+        if not is_local_resource and not image_url.startswith("/file-upload"):
+            logger.debug(f"[RocketChat] 外部图片 URL，不需要认证: {image_url[:60]}...")
+            return image_url
+        
+        # 步骤 4: 本服务器资源，使用认证头下载
+        logger.debug(
+            f"[RocketChat] 使用认证头下载图片: {full_url[:60]}... "
+            f"(认证: X-Auth-Token={self.auth_token[:10]}..., X-User-Id={self.user_id})"
+        )
+        try:
+            async with self._http_session.get(
+                full_url,
+                headers=self._auth_headers(),  # 🔑 关键：传递认证头
+                timeout=aiohttp.ClientTimeout(total=10)
+            ) as resp:
+                if resp.status >= 400:
+                    logger.warning(
+                        f"[RocketChat] 下载图片失败 {resp.status}: {full_url}"
+                    )
+                    return None
+                image_data = await resp.read()
+        except Exception as exc:
+            logger.warning(
+                f"[RocketChat] 下载图片异常: {full_url} → {exc!r}"
+            )
+            return None
+        
+        if not image_data:
+            logger.warning(f"[RocketChat] 图片数据为空: {full_url}")
+            return None
+        
+        # 步骤 5: 转换为 Base64 URI
+        # 注：使用 base64:// 格式，openai_source 会自动转换为 OpenAI 支持的格式
+        logger.debug(f"[RocketChat] 成功下载图片，转换为 Base64: {full_url[:60]}...")
+        b64_data = base64.b64encode(image_data).decode('utf-8')
+        return f"base64://{b64_data}"
+
+    def _classify_file_kind(self, file_obj: dict) -> str:
+        """基于 MIME / 文件名 / URL 推断文件类别。"""
+        candidates: List[str] = []
+
+        for key in ("type", "mimeType", "contentType"):
+            value = file_obj.get(key)
+            if isinstance(value, str) and value:
+                candidates.append(value)
+
+        for key in ("name", "title", "url", "path", "title_link", "titleLink", "link"):
+            value = file_obj.get(key)
+            if not isinstance(value, str) or not value:
+                continue
+            guessed, _ = mimetypes.guess_type(value.split("?", 1)[0])
+            if guessed:
+                candidates.append(guessed)
+
+        for candidate in candidates:
+            if candidate.startswith("image/"):
+                return "image"
+            if candidate.startswith("audio/"):
+                return "audio"
+            if candidate.startswith("video/"):
+                return "video"
+
+        return "file"
+
+    async def _get_message_by_id(self, msg_id: str) -> Optional[dict]:
+        """
+        通过 RocketChat REST API 获取特定消息的完整内容。
+        
+        用于获取被引用消息（通过 mrid）或线程父消息（通过 tmid）的完整内容，
+        以便从中提取图片和其他附件。
+        
+        Args:
+            msg_id: 消息ID
+        
+        Returns:
+            消息对象dict，包含完整的attachments/files等字段；获取失败时返回None
+        
+        例子:
+            # 获取被引用消息
+            msg = await self._get_message_by_id("oEijsLy7KT5DQ2dW9")
+            if msg:
+                # 从这个消息中提取图片
+                images = await self._extract_image_urls(msg)
+        """
+        try:
+            if not self.auth_token or not self.user_id:
+                logger.debug(f"[RocketChat] Auth not ready, cannot fetch message {msg_id}")
+                return None
+            
+            # 使用 /api/v1/chat.getMessage 端点获取消息
+            url = f"{self.server_url}/api/v1/chat.getMessage"
+            headers = self._auth_headers()
+            params = {"msgId": msg_id}
+            
+            async with self._http_session.get(
+                url, 
+                headers=headers, 
+                params=params,
+                timeout=aiohttp.ClientTimeout(total=5)
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    if data.get("success"):
+                        message = data.get("message")
+                        logger.debug(f"[RocketChat] Successfully fetched referenced message {msg_id}")
+                        return message
+                else:
+                    logger.debug(
+                        f"[RocketChat] API returned {resp.status} when fetching message {msg_id}"
+                    )
+        except asyncio.TimeoutError:
+            logger.debug(f"[RocketChat] Timeout fetching message {msg_id}")
+        except Exception as e:
+            logger.debug(f"[RocketChat] Error fetching message {msg_id}: {e}")
+        
+        return None
+
+    async def _extract_image_urls(self, raw_msg: dict, _nesting_depth: int = 0) -> List[str]:
+        """
+        从 Rocket.Chat 多种附件/文件结构中提取图片 URL。
+        
+        :param raw_msg: RocketChat 消息原始数据
+        :param _nesting_depth: 内部参数，表示当前递归深度（最多两层嵌套）
+        """
+        image_urls: List[str] = []
+
+        async def add_image_candidate(candidate: Any, force: bool = False) -> None:
+            if not candidate:
+                return
+
+            if isinstance(candidate, dict):
+                for key in (
+                    "url",
+                    "path",
+                    "image_url",
+                    "imageUrl",
+                    "title_link",
+                    "titleLink",
+                    "link",
+                ):
+                    await add_image_candidate(candidate.get(key), force=force)
+                return
+
+            if not isinstance(candidate, str):
+                return
+
+            if force:
+                image_urls.append(await self._normalize_media_url(candidate))
+                return
+
+            guessed, _ = mimetypes.guess_type(candidate.split("?", 1)[0])
+            if guessed and guessed.startswith("image/"):
+                image_urls.append(await self._normalize_media_url(candidate))
+
+        for key in (
+            "image_url",
+            "imageUrl",
+            "image",
+            "thumb_url",
+            "thumbUrl",
+            "image_preview",
+            "imagePreview",
+        ):
+            await add_image_candidate(raw_msg.get(key), force=True)
+
+        attachments_raw = raw_msg.get("attachments", [])
+        if isinstance(attachments_raw, dict):
+            attachments = [attachments_raw]
+        else:
+            attachments = [att for att in attachments_raw if isinstance(att, dict)]
+
+        for att in attachments:
+            mime_type = (
+                att.get("image_type") or att.get("type") or att.get("mimeType") or ""
+            )
+            is_image_attachment = bool(
+                att.get("image_dimensions")
+            ) or mime_type.startswith("image/")
+
+            for key in (
+                "image_url",
+                "imageUrl",
+                "image",
+                "image_preview",
+                "imagePreview",
+                "thumb_url",
+                "thumbUrl",
+                "url",
+                "path",
+                "title_link",
+                "titleLink",
+            ):
+                await add_image_candidate(
+                    att.get(key),
+                    force=is_image_attachment
+                    or key
+                    in {
+                        "image_url",
+                        "imageUrl",
+                        "image_preview",
+                        "imagePreview",
+                        "thumb_url",
+                        "thumbUrl",
+                    },
+                )
+            
+            # 🔧 新增: 处理嵌套的 attachments (引用消息中的图片)
+            # RocketChat 在引用消息时，被引用消息的 attachments 会被嵌套在 
+            # 当前消息的 attachments[].attachments[] 中
+            nested_attachments_raw = att.get("attachments", [])
+            if nested_attachments_raw:
+                nested_attachments = (
+                    [nested_attachments_raw]
+                    if isinstance(nested_attachments_raw, dict)
+                    else [a for a in nested_attachments_raw if isinstance(a, dict)]
+                )
+                for nested_att in nested_attachments:
+                    nested_mime_type = (
+                        nested_att.get("image_type")
+                        or nested_att.get("type")
+                        or nested_att.get("mimeType")
+                        or ""
+                    )
+                    nested_is_image = bool(
+                        nested_att.get("image_dimensions")
+                    ) or nested_mime_type.startswith("image/")
+
+                    for key in (
+                        "image_url",
+                        "imageUrl",
+                        "image",
+                        "image_preview",
+                        "imagePreview",
+                        "thumb_url",
+                        "thumbUrl",
+                        "url",
+                        "path",
+                        "title_link",
+                        "titleLink",
+                    ):
+                        await add_image_candidate(
+                            nested_att.get(key),
+                            force=nested_is_image
+                            or key
+                            in {
+                                "image_url",
+                                "imageUrl",
+                                "image_preview",
+                                "imagePreview",
+                                "thumb_url",
+                                "thumbUrl",
+                            },
+                        )
+                    
+                    # 🔧 继续处理第二层嵌套附件 attachments[].attachments[].attachments[]
+                    deeper_nested_raw = nested_att.get("attachments", [])
+                    if deeper_nested_raw:
+                        deeper_nested = (
+                            [deeper_nested_raw]
+                            if isinstance(deeper_nested_raw, dict)
+                            else [a for a in deeper_nested_raw if isinstance(a, dict)]
+                        )
+                        for deeper_att in deeper_nested:
+                            deeper_mime_type = (
+                                deeper_att.get("image_type")
+                                or deeper_att.get("type")
+                                or deeper_att.get("mimeType")
+                                or ""
+                            )
+                            deeper_is_image = bool(
+                                deeper_att.get("image_dimensions")
+                            ) or deeper_mime_type.startswith("image/")
+
+                            for key in (
+                                "image_url",
+                                "imageUrl",
+                                "image",
+                                "image_preview",
+                                "imagePreview",
+                                "thumb_url",
+                                "thumbUrl",
+                                "url",
+                                "path",
+                                "title_link",
+                                "titleLink",
+                            ):
+                                await add_image_candidate(
+                                    deeper_att.get(key),
+                                    force=deeper_is_image
+                                    or key
+                                    in {
+                                        "image_url",
+                                        "imageUrl",
+                                        "image_preview",
+                                        "imagePreview",
+                                        "thumb_url",
+                                        "thumbUrl",
+                                    },
+                                )
+
+        files_raw = raw_msg.get("files", [])
+        if isinstance(files_raw, dict):
+            files = [files_raw]
+        else:
+            files = [f for f in files_raw if isinstance(f, dict)]
+
+        for file_obj in files:
+            is_image_file = self._classify_file_kind(file_obj) == "image"
+
+            # 首先尝试从现有的 URL 字段提取
+            for key in ("url", "path", "title_link", "titleLink", "link"):
+                await add_image_candidate(file_obj.get(key), force=is_image_file)
+            
+            # 🔧 改进: 如果是图片但没有 URL，尝试从 _id 和 name 构造
+            # 但跳过缩略图文件 (thumb-*.*)
+            if is_image_file and not any(file_obj.get(k) for k in ("url", "path", "title_link", "titleLink", "link")):
+                file_id = file_obj.get("_id")
+                file_name = file_obj.get("name")
+                
+                # 跳过缩略图文件
+                if file_id and file_name and not file_name.startswith("thumb-"):
+                    constructed_url = f"{self.server_url}/file-upload/{file_id}/{file_name}"
+                    image_urls.append(await self._normalize_media_url(constructed_url))
+
+        for file_key in ("file", "fileUpload"):
+            single_file = raw_msg.get(file_key)
+            if not isinstance(single_file, dict):
+                continue
+
+            is_image_file = self._classify_file_kind(single_file) == "image"
+
+            # 首先尝试从现有的 URL 字段提取
+            for key in ("url", "path", "title_link", "titleLink", "link"):
+                await add_image_candidate(single_file.get(key), force=is_image_file)
+            
+            # 🔧 改进: 如果是图片但没有 URL，尝试从 _id 和 name 构造
+            # 但跳过缩略图文件 (thumb-*.*)
+            if is_image_file and not any(single_file.get(k) for k in ("url", "path", "title_link", "titleLink", "link")):
+                file_id = single_file.get("_id")
+                file_name = single_file.get("name")
+                
+                # 跳过缩略图文件
+                if file_id and file_name and not file_name.startswith("thumb-"):
+                    constructed_url = f"{self.server_url}/file-upload/{file_id}/{file_name}"
+                    image_urls.append(await self._normalize_media_url(constructed_url))
+
+        for url_obj in raw_msg.get("urls", []):
+            if not isinstance(url_obj, dict):
+                continue
+            meta = url_obj.get("meta") if isinstance(url_obj.get("meta"), dict) else {}
+            headers = (
+                url_obj.get("headers")
+                if isinstance(url_obj.get("headers"), dict)
+                else {}
+            )
+            content_type = (
+                meta.get("contentType")
+                or headers.get("contentType")
+                or headers.get("content-type")
+                or ""
+            )
+            if not str(content_type).startswith("image/"):
+                continue
+            candidate = url_obj.get("url") or url_obj.get("parsedUrl")
+            if candidate:
+                image_urls.append(await self._normalize_media_url(candidate))
+
+        # 🔑 新增: 处理被引用消息中的图片
+        # 
+        # RocketChat 嵌套引用限制：最多处理两层嵌套
+        # - 深度 0：原始消息（直接包含图片）
+        # - 深度 1：引用消息（附件中的嵌套附件包含图片）
+        # - 深度 2：再引用消息（嵌套的嵌套中包含图片）
+        # - 深度 ≥3：不再处理（RocketChat 不再包含图片数据）
+        
+        if _nesting_depth < 2:  # 只在深度 < 2 时继续递归
+            processed_msg_ids: Set[str] = set()  # 避免无限循环
+            referenced_msg_ids: List[str] = []
+            
+            # 检查 tmid (线程消息)
+            if raw_msg.get("tmid"):
+                tmid = raw_msg.get("tmid")
+                if tmid not in processed_msg_ids:
+                    referenced_msg_ids.append(tmid)
+                    processed_msg_ids.add(tmid)
+            
+            # 检查 attachments 中的 mrid (引用消息)
+            for att in attachments:
+                mrid = att.get("mrid")
+                if mrid and mrid not in processed_msg_ids:
+                    referenced_msg_ids.append(mrid)
+                    processed_msg_ids.add(mrid)
+            
+            # 通过 API 获取被引用消息，递归提取其中的图片
+            for msg_id in referenced_msg_ids:
+                referenced_msg = await self._get_message_by_id(msg_id)
+                if referenced_msg:
+                    # 递归调用 _extract_image_urls 处理被引用消息，深度 +1
+                    nested_images = await self._extract_image_urls(referenced_msg, _nesting_depth + 1)
+                    for img_url in nested_images:
+                        if img_url not in image_urls:
+                            image_urls.append(img_url)
+
+        # 🔧 处理所有图片 URL，确保需要认证的图片能够被正确识别
+        # RocketChat 的相对 URL（如 /file-upload/...）需要认证头，
+        # 但 AstrBot 本体下载时没有这些凭证。
+        # 解决方案：提前下载并转换为 Base64 URI，确保 AstrBot 本体能直接处理。
+        processed_urls: List[str] = []
+        for image_url in image_urls:
+            if image_url.startswith(self.server_url) or image_url.startswith("/file-upload"):
+                # RocketChat 服务器上的资源，需要认证头
+                base64_url = await self._download_image_with_auth(image_url)
+                if base64_url:
+                    processed_urls.append(base64_url)
+                    logger.debug(
+                        f"[RocketChat] 图片已转换为 Base64: {image_url[:60]}..."
+                    )
+            else:
+                # 外部 URL，直接使用
+                processed_urls.append(image_url)
+
+        deduped_urls: List[str] = []
+        for image_url in processed_urls:
+            if image_url not in deduped_urls:
+                deduped_urls.append(image_url)
+        return deduped_urls
+
+    async def _extract_file_components(self, raw_msg: dict) -> List[File]:
+        """从 Rocket.Chat 文件结构中提取严格意义上的普通文件组件。"""
+        files: List[File] = []
+
+        async def add_file_candidate(file_obj: dict) -> None:
+            file_kind = self._classify_file_kind(file_obj)
+            if file_kind != "file":
+                return
+
+            file_name = file_obj.get("name") or file_obj.get("title") or "attachment"
+
+            file_url = None
+            for key in ("url", "path", "title_link", "titleLink", "link"):
+                value = file_obj.get(key)
+                if value:
+                    file_url = await self._normalize_media_url(value)
+                    break
+
+            if file_url:
+                files.append(File(name=file_name, url=file_url))
+
+        files_raw = raw_msg.get("files", [])
+        if isinstance(files_raw, dict):
+            iterable = [files_raw]
+        else:
+            iterable = [f for f in files_raw if isinstance(f, dict)]
+        for file_obj in iterable:
+            await add_file_candidate(file_obj)
+
+        for file_key in ("file", "fileUpload"):
+            single_file = raw_msg.get(file_key)
+            if isinstance(single_file, dict):
+                await add_file_candidate(single_file)
+
+        deduped: List[File] = []
+        seen: set[tuple[str, str]] = set()
+        for file_comp in files:
+            key = (file_comp.name, file_comp.url)
+            if key not in seen:
+                seen.add(key)
+                deduped.append(file_comp)
+        return deduped
+
+    async def _extract_record_components(self, raw_msg: dict) -> List[Record]:
+        """从 Rocket.Chat 文件结构中提取语音组件。"""
+        records: List[Record] = []
+
+        async def add_record_candidate(file_obj: dict) -> None:
+            if self._classify_file_kind(file_obj) != "audio":
+                return
+
+            for key in ("url", "path", "title_link", "titleLink", "link"):
+                value = file_obj.get(key)
+                if value:
+                    records.append(
+                        Record.fromURL(await self._normalize_media_url(value))
+                    )
+                    break
+
+        files_raw = raw_msg.get("files", [])
+        if isinstance(files_raw, dict):
+            iterable = [files_raw]
+        else:
+            iterable = [f for f in files_raw if isinstance(f, dict)]
+        for file_obj in iterable:
+            await add_record_candidate(file_obj)
+
+        for file_key in ("file", "fileUpload"):
+            single_file = raw_msg.get(file_key)
+            if isinstance(single_file, dict):
+                await add_record_candidate(single_file)
+
+        deduped: List[Record] = []
+        seen: set[str] = set()
+        for record in records:
+            if record.file and record.file not in seen:
+                seen.add(record.file)
+                deduped.append(record)
+        return deduped
+
+    async def _extract_video_components(self, raw_msg: dict) -> List[Video]:
+        """从 Rocket.Chat 文件结构中提取视频组件。"""
+        videos: List[Video] = []
+
+        async def add_video_candidate(file_obj: dict) -> None:
+            if self._classify_file_kind(file_obj) != "video":
+                return
+
+            for key in ("url", "path", "title_link", "titleLink", "link"):
+                value = file_obj.get(key)
+                if value:
+                    videos.append(Video.fromURL(await self._normalize_media_url(value)))
+                    break
+
+        files_raw = raw_msg.get("files", [])
+        if isinstance(files_raw, dict):
+            iterable = [files_raw]
+        else:
+            iterable = [f for f in files_raw if isinstance(f, dict)]
+        for file_obj in iterable:
+            await add_video_candidate(file_obj)
+
+        for file_key in ("file", "fileUpload"):
+            single_file = raw_msg.get(file_key)
+            if isinstance(single_file, dict):
+                await add_video_candidate(single_file)
+
+        deduped: List[Video] = []
+        seen: set[str] = set()
+        for video in videos:
+            if video.file and video.file not in seen:
+                seen.add(video.file)
+                deduped.append(video)
+        return deduped
+
+    async def _process_incoming_message(self, raw_msg: dict) -> None:
+        """
+        将 Rocket.Chat 原始消息转换为 AstrBotMessage，构造事件并提交队列。
+        """
+        try:
+            # ---- 过滤规则 ----
+            # 1. 系统消息（有 t 字段，如用户加入/离开通知）
+            if raw_msg.get("t"):
+                return
+
+            # 2. 机器人自身发出的消息
+            if raw_msg.get("u", {}).get("_id") == self.user_id:
+                logger.debug("[RocketChat][IN] skip self message")
+                return
+
+            # 3. 空消息（无文本且无任何可处理媒体）
+            msg_text: str = raw_msg.get("msg", "").strip()
+            image_urls = await self._extract_image_urls(raw_msg)
+            record_components = await self._extract_record_components(raw_msg)
+            video_components = await self._extract_video_components(raw_msg)
+            file_components = await self._extract_file_components(raw_msg)
+            logger.debug(
+                "[RocketChat][IN] ← %s@%s: %r  img=%d rec=%d vid=%d file=%d"
+                % (
+                    raw_msg.get("u", {}).get("username"),
+                    raw_msg.get("rid"),
+                    (msg_text[:60] + "…") if len(msg_text) > 60 else msg_text,
+                    len(image_urls),
+                    len(record_components),
+                    len(video_components),
+                    len(file_components),
+                )
+            )
+            if (
+                not msg_text
+                and not image_urls
+                and not record_components
+                and not video_components
+                and not file_components
+            ):
+                logger.debug("[RocketChat][IN] skip empty/unsupported message")
+                return
+
+            # ---- 基本字段提取 ----
+            room_id: str = raw_msg.get("rid", "")
+            sender_id: str = raw_msg.get("u", {}).get("_id", "")
+            sender_username: str = raw_msg.get("u", {}).get("username", "")
+            sender_name: str = raw_msg.get("u", {}).get("name") or sender_username
+            # tmid 只在消息本身是线程回复时才存在；普通消息不设 thread_id，
+            # 避免把每条消息都错误地当作线程来回复
+            thread_id: Optional[str] = raw_msg.get("tmid")
+            # 解析 Rocket.Chat 的时间戳格式 {"$date": <毫秒>}
+            ts_raw = raw_msg.get("ts")
+            if isinstance(ts_raw, dict):
+                timestamp = int(ts_raw.get("$date", time.time() * 1000) / 1000)
+            else:
+                timestamp = int(time.time())
+
+            # ---- 判断消息类型 ----
+            room_type = await self._get_room_type(room_id)
+            msg_type = (
+                MessageType.FRIEND_MESSAGE
+                if room_type == "d"
+                else MessageType.GROUP_MESSAGE
+            )
+
+            # ---- 构建消息链（消息组件列表）----
+            components = []
+            if msg_text:
+                components.append(Plain(text=msg_text))
+
+            # 处理附件/文件中的媒体
+            for img_url in image_urls:
+                if img_url.startswith("base64://"):
+                    # Base64 编码的图片
+                    base64_data = img_url[9:]  # 移除 "base64://" 前缀
+                    components.append(Image.fromBase64(base64_data))
+                else:
+                    # HTTP/HTTPS 等其他 URL
+                    components.append(Image.fromURL(img_url))
+            components.extend(record_components)
+            components.extend(video_components)
+            components.extend(file_components)
+
+            # ---- 构造 AstrBotMessage ----
+            abm = AstrBotMessage()
+            abm.type = msg_type
+            abm.self_id = self.user_id
+            abm.session_id = room_id
+            abm.message_id = raw_msg.get("_id", "")
+            abm.sender = MessageMember(user_id=sender_id, nickname=sender_name)
+            abm.message = components
+            abm.message_str = msg_text
+            abm.raw_message = raw_msg
+            abm.timestamp = timestamp
+            abm.group = None
+
+            if msg_type == MessageType.GROUP_MESSAGE:
+                abm.group = Group(group_id=room_id)
+
+            # ---- 检测 @mention，决定是否唤醒 AstrBot ----
+            mentions = raw_msg.get("mentions", [])
+            bot_mentioned = any(
+                m.get("_id") == self.user_id or m.get("username") == self.bot_username
+                for m in mentions
+            )
+            if bot_mentioned:
+                # 从消息文本里去掉 @botusername，只保留实际内容
+                clean_text = msg_text.replace(f"@{self.bot_username}", "").strip()
+                abm.message_str = clean_text
+                # 更新 Plain 组件里的文本
+                for comp in abm.message:
+                    if isinstance(comp, Plain):
+                        comp.text = clean_text
+                        break
+                logger.debug(
+                    f"[RocketChat][IN] bot mentioned, clean_text={clean_text!r}"
+                )
+
+            # ---- 判断回复场景 ----
+            # is_thread_msg: 收到的消息本身就在线程里（有 tmid）
+            is_thread_msg = bool(raw_msg.get("tmid"))
+            # 频道 @mention 且不在线程里 → 引用原消息回复到大厅
+            should_quote = (
+                msg_type == MessageType.GROUP_MESSAGE
+                and bot_mentioned
+                and not is_thread_msg
+            )
+
+            # ---- 构造平台事件 ----
+            event = RocketChatMessageEvent(
+                message_str=abm.message_str,
+                message_obj=abm,
+                platform_meta=self.meta(),
+                session_id=abm.session_id,
+                room_id=room_id,
+                thread_id=thread_id,  # 线程消息时为父消息 ID，否则 None
+                quote_original=should_quote,
+                adapter=self,
+            )
+            # 群聊中 @mention 触发唤醒；私信始终处理
+            if bot_mentioned or msg_type == MessageType.FRIEND_MESSAGE:
+                event.is_at_or_wake_command = True
+
+            logger.debug(
+                "[RocketChat][IN] → commit type=%s room=%r msg=%r wake=%s"
+                % (
+                    "DM" if msg_type == MessageType.FRIEND_MESSAGE else "Group",
+                    room_id,
+                    (abm.message_str[:60] + "…")
+                    if len(abm.message_str) > 60
+                    else abm.message_str,
+                    event.is_at_or_wake_command,
+                )
+            )
+            self.commit_event(event)
+        except Exception as exc:
+            logger.error(
+                f"[RocketChat][IN] unhandled processing error: {exc!r}", exc_info=True
+            )
+            raise
+
+    # ------------------------------------------------------------------ #
+    #  消息发送方法（供 RocketChatMessageEvent 调用）                       #
+    # ------------------------------------------------------------------ #
+
+    async def send_text(
+        self,
+        room_id: str,
+        text: str,
+        tmid: Optional[str] = None,
+    ) -> None:
+        """
+        发送纯文本消息。
+
+        :param room_id: 目标房间 ID
+        :param text:    消息正文
+        :param tmid:    可选，回复的线程消息 ID（创建/追加线程）
+        """
+        payload: dict = {"roomId": room_id, "text": text}
+        if tmid:
+            payload["tmid"] = tmid
+
+        url = f"{self.server_url}/api/v1/chat.postMessage"
+        try:
+            async with self._http_session.post(
+                url, json=payload, headers=self._auth_headers()
+            ) as resp:
+                data = await resp.json()
+                if not data.get("success"):
+                    logger.error(f"[RocketChat] 发送文本失败: {data}")
+        except Exception as exc:
+            logger.error(f"[RocketChat] 发送文本异常: {exc!r}")
+
+    async def send_with_quote(
+        self,
+        room_id: str,
+        text: str,
+        original_msg: dict,
+        sender_name: str,
+        tmid: Optional[str] = None,
+    ) -> None:
+        """
+        发送带引用原始消息的回复（频道 @mention 场景）。
+
+        :param room_id:      目标房间 ID
+        :param text:         机器人回复正文
+        :param original_msg: 被引用的原始消息 raw_msg dict
+        :param sender_name:  被引用消息的发送者显示名
+        :param tmid:         可选线程 ID
+        """
+        msg_id = original_msg.get("_id", "")
+        link = self._build_message_link(room_id, msg_id)
+
+        # 使用 Rocket.Chat 原生引用格式：[ ](链接) 后接回复内容
+        if link:
+            quote_text = f"[ ]({link}) {text}"
+        else:
+            quote_text = text
+
+        payload: dict = {
+            "roomId": room_id,
+            "text": quote_text,
+        }
+        if tmid:
+            payload["tmid"] = tmid
+
+        url = f"{self.server_url}/api/v1/chat.postMessage"
+        try:
+            async with self._http_session.post(
+                url, json=payload, headers=self._auth_headers()
+            ) as resp:
+                data = await resp.json()
+                if not data.get("success"):
+                    logger.error(f"[RocketChat] 引用回复失败: {data}")
+        except Exception as exc:
+            logger.error(f"[RocketChat] 引用回复异常: {exc!r}")
+
+    async def send_image_url(
+        self,
+        room_id: str,
+        image_url: str,
+        text: str = "",
+        tmid: Optional[str] = None,
+    ) -> None:
+        """
+        通过 URL 发送图片消息（使用 attachments 形式）。
+
+        :param room_id:   目标房间 ID
+        :param image_url: 图片公开 URL
+        :param text:      可选的消息正文
+        """
+        payload = {
+            "roomId": room_id,
+            "text": text,
+            "attachments": [{"image_url": image_url}],
+        }
+        if tmid:
+            payload["tmid"] = tmid
+        url = f"{self.server_url}/api/v1/chat.postMessage"
+        try:
+            async with self._http_session.post(
+                url, json=payload, headers=self._auth_headers()
+            ) as resp:
+                data = await resp.json()
+                if not data.get("success"):
+                    logger.error(f"[RocketChat] 发送图片 URL 失败: {data}")
+        except Exception as exc:
+            logger.error(f"[RocketChat] 发送图片 URL 异常: {exc!r}")
+
+    def _infer_upload_content_type(self, file_path: str, filename: str) -> str:
+        """推断上传文件 MIME 类型。"""
+        guessed_type, _ = mimetypes.guess_type(filename)
+        if guessed_type:
+            return guessed_type
+
+        guessed_type, _ = mimetypes.guess_type(file_path)
+        if guessed_type:
+            return guessed_type
+
+        try:
+            with open(file_path, "rb") as fp:
+                header = fp.read(16)
+        except Exception:
+            return "application/octet-stream"
+
+        if header.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if header.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if header.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif"
+        if header.startswith(b"BM"):
+            return "image/bmp"
+        if header.startswith(b"RIFF") and header[8:12] == b"WEBP":
+            return "image/webp"
+
+        return "application/octet-stream"
+
+    async def send_image_file(
+        self,
+        room_id: str,
+        file_path: str,
+        description: str = "",
+        tmid: Optional[str] = None,
+    ) -> None:
+        """
+        上传本地图片文件到指定房间。
+
+        :param room_id:     目标房间 ID
+        :param file_path:   本地文件路径
+        :param description: 可选描述文字
+        """
+        url = f"{self.server_url}/api/v1/rooms.upload/{room_id}"
+        # 上传不能带 Content-Type: application/json，只需认证头
+        headers = {
+            "X-Auth-Token": self.auth_token,
+            "X-User-Id": self.user_id,
+        }
+        try:
+            with open(file_path, "rb") as fp:
+                filename = (
+                    file_path.replace("\\", "/").rsplit("/", 1)[-1] or "image.png"
+                )
+                form = aiohttp.FormData()
+                content_type = self._infer_upload_content_type(file_path, filename)
+                form.add_field(
+                    "file",
+                    fp,
+                    filename=filename,
+                    content_type=content_type,
+                )
+                if description:
+                    form.add_field("description", description)
+                if tmid:
+                    form.add_field("tmid", tmid)
+
+                async with self._http_session.post(
+                    url, data=form, headers=headers
+                ) as resp:
+                    data = await resp.json()
+                    if not data.get("success"):
+                        logger.error(f"[RocketChat] 上传图片失败: {data}")
+        except FileNotFoundError:
+            logger.error(f"[RocketChat] 图片文件不存在: {file_path}")
+        except Exception as exc:
+            logger.error(f"[RocketChat] 上传图片异常: {exc!r}")
+
+    async def send_file(
+        self,
+        room_id: str,
+        file_path: str,
+        filename: str | None = None,
+        description: str = "",
+        tmid: Optional[str] = None,
+    ) -> None:
+        """上传任意本地文件到指定房间。"""
+        url = f"{self.server_url}/api/v1/rooms.upload/{room_id}"
+        headers = {
+            "X-Auth-Token": self.auth_token,
+            "X-User-Id": self.user_id,
+        }
+        try:
+            with open(file_path, "rb") as fp:
+                resolved_name = filename or (
+                    file_path.replace("\\", "/").rsplit("/", 1)[-1] or "attachment"
+                )
+                form = aiohttp.FormData()
+                content_type = self._infer_upload_content_type(file_path, resolved_name)
+                form.add_field(
+                    "file",
+                    fp,
+                    filename=resolved_name,
+                    content_type=content_type,
+                )
+                if description:
+                    form.add_field("description", description)
+                if tmid:
+                    form.add_field("tmid", tmid)
+
+                async with self._http_session.post(
+                    url, data=form, headers=headers
+                ) as resp:
+                    data = await resp.json()
+                    if not data.get("success"):
+                        logger.error(f"[RocketChat] 上传文件失败: {data}")
+        except FileNotFoundError:
+            logger.error(f"[RocketChat] 文件不存在: {file_path}")
+        except Exception as exc:
+            logger.error(f"[RocketChat] 上传文件异常: {exc!r}")
+
+    async def _resolve_outbound_media_path(
+        self,
+        file_ref: str,
+        default_suffix: str,
+    ) -> tuple[str | None, Callable[[], None] | None]:
+        """将远端/本地/Base64 媒体引用解析为可上传的本地路径。"""
+        if file_ref.startswith("http://") or file_ref.startswith("https://"):
+            return await self._download_remote_media(file_ref, default_suffix)
+        if file_ref.startswith("base64://"):
+            return self._decode_base64_media(file_ref, default_suffix)
+
+        local_path = file_ref.replace("file:///", "").replace("file://", "")
+        return (local_path or None, None)
+
+    async def _download_remote_media(
+        self,
+        url: str,
+        default_suffix: str,
+    ) -> tuple[str | None, Callable[[], None] | None]:
+        parsed = urlparse(url)
+        filename = parsed.path.rsplit("/", 1)[-1] if parsed.path else ""
+        suffix = (
+            "." + filename.rsplit(".", 1)[-1] if "." in filename else default_suffix
+        )
+        try:
+            async with self._http_session.get(url) as resp:
+                if resp.status >= 400:
+                    logger.error(f"[RocketChat] 下载媒体失败 {resp.status}: {url}")
+                    return None, None
+                raw = await resp.read()
+        except Exception as exc:
+            logger.error(f"[RocketChat] 下载媒体异常: {exc!r}")
+            return None, None
+
+        tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+        try:
+            tmp.write(raw)
+            tmp.close()
+            return tmp.name, lambda: os.unlink(tmp.name)
+        except Exception:
+            tmp.close()
+            os.unlink(tmp.name)
+            raise
+
+    def _decode_base64_media(
+        self,
+        file_ref: str,
+        default_suffix: str,
+    ) -> tuple[str | None, Callable[[], None] | None]:
+        try:
+            raw = base64.b64decode(file_ref[len("base64://") :])
+        except Exception as exc:
+            logger.error(f"[RocketChat] Base64 媒体处理失败: {exc!r}")
+            return None, None
+
+        tmp = tempfile.NamedTemporaryFile(suffix=default_suffix, delete=False)
+        try:
+            tmp.write(raw)
+            tmp.close()
+            return tmp.name, lambda: os.unlink(tmp.name)
+        except Exception:
+            tmp.close()
+            os.unlink(tmp.name)
+            raise
+
+    async def _send_message_chain(
+        self, room_id: str, message_chain: MessageChain, tmid: Optional[str] = None
+    ) -> None:
+        """
+        将 MessageChain 发送到指定房间（内部复用方法）。
+        """
+        text_parts: List[str] = []
+
+        for comp in message_chain.chain:
+            if isinstance(comp, Plain):
+                text_parts.append(comp.text)
+            elif isinstance(comp, Image):
+                if text_parts:
+                    await self.send_text(room_id, "".join(text_parts), tmid)
+                    text_parts.clear()
+
+                file_ref: str = comp.file or ""
+                if file_ref.startswith("http"):
+                    await self.send_image_url(room_id, file_ref, tmid=tmid)
+                else:
+                    local_path = file_ref.replace("file:///", "").replace("file://", "")
+                    if local_path:
+                        await self.send_image_file(room_id, local_path, tmid=tmid)
+            elif isinstance(comp, File):
+                if text_parts:
+                    await self.send_text(room_id, "".join(text_parts), tmid)
+                    text_parts.clear()
+
+                file_ref = comp.file or comp.url or ""
+                if file_ref.startswith("http://") or file_ref.startswith("https://"):
+                    await self.send_text(
+                        room_id,
+                        f"{comp.name}: {file_ref}" if comp.name else file_ref,
+                        tmid,
+                    )
+                else:
+                    local_path = file_ref.replace("file:///", "").replace("file://", "")
+                    if local_path:
+                        await self.send_file(
+                            room_id, local_path, filename=comp.name, tmid=tmid
+                        )
+            elif isinstance(comp, Record):
+                if text_parts:
+                    await self.send_text(room_id, "".join(text_parts), tmid)
+                    text_parts.clear()
+
+                file_ref = comp.file or getattr(comp, "url", None) or ""
+                media_path, cleanup = await self._resolve_outbound_media_path(
+                    file_ref,
+                    ".ogg",
+                )
+                if media_path:
+                    try:
+                        await self.send_file(room_id, media_path, tmid=tmid)
+                    finally:
+                        if cleanup:
+                            cleanup()
+            elif isinstance(comp, Video):
+                if text_parts:
+                    await self.send_text(room_id, "".join(text_parts), tmid)
+                    text_parts.clear()
+
+                file_ref = comp.file or ""
+                media_path, cleanup = await self._resolve_outbound_media_path(
+                    file_ref,
+                    ".mp4",
+                )
+                if media_path:
+                    try:
+                        await self.send_file(room_id, media_path, tmid=tmid)
+                    finally:
+                        if cleanup:
+                            cleanup()
+            else:
+                fallback = str(comp)
+                if fallback:
+                    text_parts.append(fallback)
+
+        if text_parts:
+            await self.send_text(room_id, "".join(text_parts), tmid)
