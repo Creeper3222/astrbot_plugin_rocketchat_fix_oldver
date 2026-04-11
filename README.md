@@ -4,7 +4,7 @@
 
 将 [Rocket.Chat](https://rocket.chat) 接入 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 的消息平台适配器插件。
 
-本项目基于 [NET-Homeless/astrbot_plugin_rocket_chat_adapter](https://github.com/NET-Homeless/astrbot_plugin_rocket_chat_adapter) 二次开发，修复了嵌套引用识别与内网图片显示问题。
+本项目基于 [NET-Homeless/astrbot_plugin_rocket_chat_adapter](https://github.com/NET-Homeless/astrbot_plugin_rocket_chat_adapter) 的初始版本1.0版本进行二次开发，修复了嵌套引用识别与内网图片显示问题。
 ---
 
 ## 功能特性
