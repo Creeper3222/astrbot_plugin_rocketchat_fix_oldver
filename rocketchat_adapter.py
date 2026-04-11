@@ -22,6 +22,10 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Set
 from urllib.parse import urlparse
 
+import time
+import re  # [新增] 用于清理引用产生的特殊链接格式
+from asyncio import Queue
+
 import aiohttp
 from astrbot import logger
 from astrbot.api.event import MessageChain
@@ -1095,167 +1099,119 @@ class RocketChatAdapter(Platform):
                 deduped.append(video)
         return deduped
 
+    def _build_quote_context(self, raw_msg: dict) -> str:
+        """深度解析嵌套引用，提取历史对话上下文"""
+        lines = []
+        def _traverse(atts: list):
+            if not atts: return
+            for att in atts:
+                _traverse(att.get("attachments", []))
+                author = att.get("author_name") or "未知用户"
+                text = att.get("text", "")
+                # 清理 RocketChat 产生的空链接 [ ](url)
+                clean_text = re.sub(r'\[\s*\]\(https?://[^\)]+\)\n?', '', text).strip()
+                if clean_text:
+                    lines.append(f"{author} 说：{clean_text}")
+        _traverse(raw_msg.get("attachments", []))
+        if lines:
+            return "【系统提示：以下是引用的历史对话记录】\n" + "\n".join(lines) + "\n【历史记录结束】\n\n"
+        return ""
+
     async def _process_incoming_message(self, raw_msg: dict) -> None:
-        """
-        将 Rocket.Chat 原始消息转换为 AstrBotMessage，构造事件并提交队列。
-        """
-        try:
-            # ---- 过滤规则 ----
-            # 1. 系统消息（有 t 字段，如用户加入/离开通知）
-            if raw_msg.get("t"):
-                return
+        """解析 Rocket.Chat 推送的消息，修复识图与嵌套引用冲突"""
+        logger.debug(f"[RocketChat][IN] Raw message: {raw_msg}")
 
-            # 2. 机器人自身发出的消息
-            if raw_msg.get("u", {}).get("_id") == self.user_id:
-                logger.debug("[RocketChat][IN] skip self message")
-                return
+        # 1. 提取当前文本并清理干扰链接
+        raw_msg_text = raw_msg.get("msg", "")
+        clean_current_text = re.sub(r'\[\s*\]\(https?://[^\)]+\)\n?', '', raw_msg_text).strip()
 
-            # 3. 空消息（无文本且无任何可处理媒体）
-            msg_text: str = raw_msg.get("msg", "").strip()
-            image_urls = await self._extract_image_urls(raw_msg)
-            record_components = await self._extract_record_components(raw_msg)
-            video_components = await self._extract_video_components(raw_msg)
-            file_components = await self._extract_file_components(raw_msg)
-            logger.debug(
-                "[RocketChat][IN] ← %s@%s: %r  img=%d rec=%d vid=%d file=%d"
-                % (
-                    raw_msg.get("u", {}).get("username"),
-                    raw_msg.get("rid"),
-                    (msg_text[:60] + "…") if len(msg_text) > 60 else msg_text,
-                    len(image_urls),
-                    len(record_components),
-                    len(video_components),
-                    len(file_components),
-                )
-            )
-            if (
-                not msg_text
-                and not image_urls
-                and not record_components
-                and not video_components
-                and not file_components
-            ):
-                logger.debug("[RocketChat][IN] skip empty/unsupported message")
-                return
+        # 2. 提取嵌套引用上下文
+        quote_context = self._build_quote_context(raw_msg)
 
-            # ---- 基本字段提取 ----
-            room_id: str = raw_msg.get("rid", "")
-            sender_id: str = raw_msg.get("u", {}).get("_id", "")
-            sender_username: str = raw_msg.get("u", {}).get("username", "")
-            sender_name: str = raw_msg.get("u", {}).get("name") or sender_username
-            # tmid 只在消息本身是线程回复时才存在；普通消息不设 thread_id，
-            # 避免把每条消息都错误地当作线程来回复
-            thread_id: Optional[str] = raw_msg.get("tmid")
-            # 解析 Rocket.Chat 的时间戳格式 {"$date": <毫秒>}
-            ts_raw = raw_msg.get("ts")
-            if isinstance(ts_raw, dict):
-                timestamp = int(ts_raw.get("$date", time.time() * 1000) / 1000)
+        # 3. 提取媒体组件 (使用你旧版中已 debug 成功的 _extract 系列方法)
+        image_urls = await self._extract_image_urls(raw_msg)
+        record_components = await self._extract_record_components(raw_msg)
+        video_components = await self._extract_video_components(raw_msg)
+        file_components = await self._extract_file_components(raw_msg)
+
+        if not any([clean_current_text, quote_context, image_urls, record_components, video_components, file_components]):
+            return
+
+        # 提取发送者和房间信息 (保留原版日志习惯)
+        room_id = raw_msg.get("rid", "")
+        sender_username = raw_msg.get("u", {}).get("username", "")
+        sender_name = raw_msg.get("u", {}).get("name") or sender_username
+        
+        # 处理消息类型和 @ 逻辑
+        room_type = await self._get_room_type(room_id)
+        msg_type = MessageType.FRIEND_MESSAGE if room_type == "d" else MessageType.GROUP_MESSAGE
+        mentions = raw_msg.get("mentions", [])
+        bot_mentioned = any(m.get("_id") == self.user_id or m.get("username") == self.bot_username for m in mentions)
+        
+        if bot_mentioned:
+            clean_current_text = clean_current_text.replace(f"@{self.bot_username}", "").strip()
+
+        # ---- 🚀 修复核心：构造最终文本，确保不干扰识图插件 ----
+        final_bot_prompt = ""
+        if quote_context:
+            final_bot_prompt = f"{quote_context}【当前发送者：{sender_name}】\n{clean_current_text or '（发送了媒体文件）'}"
+        else:
+            final_bot_prompt = clean_current_text
+
+        # ---- 🚀 修复核心：正确封装图片组件 (关键点) ----
+        components = []
+        if final_bot_prompt:
+            components.append(Plain(text=final_bot_prompt))
+
+        for img_url in image_urls:
+            # 必须识别旧版 _extract_image_urls 转换出的 base64:// 前缀
+            if img_url.startswith("base64://"):
+                try:
+                    b64_data = img_url[9:]
+                    components.append(Image.fromBase64(b64_data))
+                    logger.debug(f"[RocketChat] Added Image component from Base64 (len={len(b64_data)})")
+                except Exception as e:
+                    logger.error(f"[RocketChat] Failed to load base64 image: {e}")
             else:
-                timestamp = int(time.time())
+                components.append(Image.fromURL(img_url))
 
-            # ---- 判断消息类型 ----
-            room_type = await self._get_room_type(room_id)
-            msg_type = (
-                MessageType.FRIEND_MESSAGE
-                if room_type == "d"
-                else MessageType.GROUP_MESSAGE
-            )
+        components.extend(record_components)
+        components.extend(video_components)
+        components.extend(file_components)
 
-            # ---- 构建消息链（消息组件列表）----
-            components = []
-            if msg_text:
-                components.append(Plain(text=msg_text))
+        # 构造 AstrBotMessage
+        abm = AstrBotMessage()
+        abm.type = msg_type
+        abm.self_id = self.user_id
+        abm.session_id = room_id
+        abm.message_id = raw_msg.get("_id", "")
+        abm.sender = MessageMember(user_id=raw_msg.get("u", {}).get("_id", ""), nickname=sender_name)
+        abm.message = components
+        abm.message_str = final_bot_prompt # 重要：视觉插件会读取此字段作为 Prompt
+        abm.raw_message = raw_msg
+        
+        ts_raw = raw_msg.get("ts")
+        abm.timestamp = int(ts_raw.get("$date", time.time()*1000)/1000) if isinstance(ts_raw, dict) else int(time.time())
+        if msg_type == MessageType.GROUP_MESSAGE:
+            abm.group = Group(group_id=room_id)
 
-            # 处理附件/文件中的媒体
-            for img_url in image_urls:
-                if img_url.startswith("base64://"):
-                    # Base64 编码的图片
-                    base64_data = img_url[9:]  # 移除 "base64://" 前缀
-                    components.append(Image.fromBase64(base64_data))
-                else:
-                    # HTTP/HTTPS 等其他 URL
-                    components.append(Image.fromURL(img_url))
-            components.extend(record_components)
-            components.extend(video_components)
-            components.extend(file_components)
+        # 日志保持原样
+        logger.debug(f"[RocketChat][IN] ← {sender_name}: {final_bot_prompt[:100]!r} (img={len(image_urls)})")
 
-            # ---- 构造 AstrBotMessage ----
-            abm = AstrBotMessage()
-            abm.type = msg_type
-            abm.self_id = self.user_id
-            abm.session_id = room_id
-            abm.message_id = raw_msg.get("_id", "")
-            abm.sender = MessageMember(user_id=sender_id, nickname=sender_name)
-            abm.message = components
-            abm.message_str = msg_text
-            abm.raw_message = raw_msg
-            abm.timestamp = timestamp
-            abm.group = None
+        event = RocketChatMessageEvent(
+            message_str=abm.message_str,
+            message_obj=abm,
+            platform_meta=self.meta(),
+            session_id=abm.session_id,
+            room_id=room_id,
+            thread_id=raw_msg.get("tmid"),
+            quote_original=(msg_type == MessageType.GROUP_MESSAGE and bot_mentioned),
+            adapter=self,
+        )
+        if bot_mentioned or msg_type == MessageType.FRIEND_MESSAGE:
+            event.is_at_or_wake_command = True
 
-            if msg_type == MessageType.GROUP_MESSAGE:
-                abm.group = Group(group_id=room_id)
-
-            # ---- 检测 @mention，决定是否唤醒 AstrBot ----
-            mentions = raw_msg.get("mentions", [])
-            bot_mentioned = any(
-                m.get("_id") == self.user_id or m.get("username") == self.bot_username
-                for m in mentions
-            )
-            if bot_mentioned:
-                # 从消息文本里去掉 @botusername，只保留实际内容
-                clean_text = msg_text.replace(f"@{self.bot_username}", "").strip()
-                abm.message_str = clean_text
-                # 更新 Plain 组件里的文本
-                for comp in abm.message:
-                    if isinstance(comp, Plain):
-                        comp.text = clean_text
-                        break
-                logger.debug(
-                    f"[RocketChat][IN] bot mentioned, clean_text={clean_text!r}"
-                )
-
-            # ---- 判断回复场景 ----
-            # is_thread_msg: 收到的消息本身就在线程里（有 tmid）
-            is_thread_msg = bool(raw_msg.get("tmid"))
-            # 频道 @mention 且不在线程里 → 引用原消息回复到大厅
-            should_quote = (
-                msg_type == MessageType.GROUP_MESSAGE
-                and bot_mentioned
-                and not is_thread_msg
-            )
-
-            # ---- 构造平台事件 ----
-            event = RocketChatMessageEvent(
-                message_str=abm.message_str,
-                message_obj=abm,
-                platform_meta=self.meta(),
-                session_id=abm.session_id,
-                room_id=room_id,
-                thread_id=thread_id,  # 线程消息时为父消息 ID，否则 None
-                quote_original=should_quote,
-                adapter=self,
-            )
-            # 群聊中 @mention 触发唤醒；私信始终处理
-            if bot_mentioned or msg_type == MessageType.FRIEND_MESSAGE:
-                event.is_at_or_wake_command = True
-
-            logger.debug(
-                "[RocketChat][IN] → commit type=%s room=%r msg=%r wake=%s"
-                % (
-                    "DM" if msg_type == MessageType.FRIEND_MESSAGE else "Group",
-                    room_id,
-                    (abm.message_str[:60] + "…")
-                    if len(abm.message_str) > 60
-                    else abm.message_str,
-                    event.is_at_or_wake_command,
-                )
-            )
-            self.commit_event(event)
-        except Exception as exc:
-            logger.error(
-                f"[RocketChat][IN] unhandled processing error: {exc!r}", exc_info=True
-            )
-            raise
+        self.commit_event(event)
 
     # ------------------------------------------------------------------ #
     #  消息发送方法（供 RocketChatMessageEvent 调用）                       #
