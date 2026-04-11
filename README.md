@@ -4,10 +4,12 @@
 
 将 [Rocket.Chat](https://rocket.chat) 接入 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 的消息平台适配器插件。
 
+本项目基于 [NET-Homeless/astrbot_plugin_rocket_chat_adapter](https://github.com/NET-Homeless/astrbot_plugin_rocket_chat_adapter) 二次开发，修复了嵌套引用识别与内网图片显示问题。
 ---
 
 ## 功能特性
-
+- ✅ **修复嵌套引用获取不了历史上下文的问题** — 修复嵌套引用获取不了历史上下文的问题
+- ✅ **修复引用图片识别不到的问题** — 修复引用图片识别不到的问题
 - ✅ **实时消息接收** — 基于 WebSocket（DDP 协议）订阅频道、私有群组、私信消息
 - ✅ **消息发送** — 通过 REST API 发送文本、图片、语音、视频和普通文件
 - ✅ **自动重连** — WebSocket 断线后自动重连，无需人工干预
